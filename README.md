@@ -16,7 +16,7 @@ The plugin has two parts:
 - `lua/` draws the sidebar, binds keys and runs file operations inside Neovim.
 - `index/` is a separate program written in [Blood](https://blood-lang.org). It walks the
   project once into memory, watches it for changes, ranks matches for the jump filter and
-  reads Git status. Neovim talks to it over stdin and stdout; `doc/protocol.md` describes
+  reads Git status. Neovim talks to it over stdin and stdout; `docs/protocol.md` describes
   the messages.
 
 If the index program is missing or exits, the tree still browses and file operations still

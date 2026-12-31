@@ -1,4 +1,4 @@
-/// The wire format: one JSON object per line in each direction. See `doc/protocol.md`.
+/// The wire format: one JSON object per line in each direction. See `docs/protocol.md`.
 namespace sidetree_index
 
 pub enum Request {

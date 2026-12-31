@@ -1,6 +1,6 @@
 /// `sidetree-index`: the index process behind the sidetree.nvim file tree. Reads one JSON
 /// request per line on standard input and writes responses and events, one JSON object per
-/// line, on standard output. The contract is `doc/protocol.md`.
+/// line, on standard output. The contract is `docs/protocol.md`.
 namespace sidetree_index
 
 pub fn main() -> u8 {

@@ -1,4 +1,4 @@
---- Client for the index process (see doc/protocol.md).
+--- Client for the index process (see docs/protocol.md).
 --- Directory listing falls back to a plain Lua read when the process is not running, so
 --- browsing keeps working if the executable is missing or has exited.
 local M = {}
