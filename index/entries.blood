@@ -1,0 +1,172 @@
+/// The in-memory list of indexed paths: one byte arena holding every path relative to the root,
+/// and one small fixed-size record per path.
+namespace sidetree_index
+
+@derive(Copy, Eq, Show)
+pub enum Kind { File, Dir, Link }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "dir",
+        .Link => "link",
+    }
+}
+
+pub fn Kind.of(k: std.sys.FileKind) -> Kind {
+    match k {
+        .Dir => .Dir,
+        .Symlink => .Link,
+        .File => .File,
+        .Other => .File,
+    }
+}
+
+/// Stands in `Rec.parent` for an entry directly inside the root.
+pub const NO_PARENT: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct Rec {
+    pub off: u32,
+    pub len: u32,
+    /// Offset inside the path where the last segment starts.
+    pub name_at: u32,
+    /// Number of path segments: 1 for an entry directly inside the root.
+    pub depth: u32,
+    /// Position of the entry for the directory this one lies in, or `NO_PARENT`.
+    pub parent: u32,
+    pub kind: Kind,
+    pub ignored: bool,
+}
+
+pub struct Entries {
+    pub bytes: std.bytes.Bytes,
+    pub recs: Vec<Rec>,
+    /// Position of every directory entry, by path.
+    priv dirs: Map<str, u32>,
+    /// The parent of the entry added last: the next one usually shares it.
+    priv recent_parent: u32,
+}
+
+pub fn Entries.new() -> Entries {
+    Entries { bytes: std.bytes.Bytes.new(), recs: [], dirs: Map.new(), recent_parent: NO_PARENT }
+}
+
+pub fn Entries.len(e: Entries) -> u64 { e.recs.len() }
+
+pub fn Entries.clear(mut e: Entries) {
+    e.bytes.clear()
+    e.recs.clear()
+    e.dirs = Map.new()
+    e.recent_parent = NO_PARENT
+}
+
+priv fn Entries.parent_of(mut e: Entries, dir: [u8]) -> u32 {
+    if e.recent_parent != NO_PARENT && bytes_eq(e.path(e.recent_parent.to_u64()), dir) { return e.recent_parent }
+    let .Ok(key) = (try std.text.from_utf8_slice(dir)) else { return NO_PARENT }
+    e.recent_parent = e.dirs.lookup(key) ?? NO_PARENT
+    e.recent_parent
+}
+
+/// Adds one entry. Its directory, when it has one, must have been added before it.
+pub fn Entries.add(mut e: Entries, path: [u8], kind: Kind, ignored: bool) {
+    let name_at: u64 = 0
+    let depth: u32 = 1
+    for i in 0..path.len() {
+        if path[i] == '/' {
+            name_at = i + 1
+            depth += 1
+        }
+    }
+    let parent: u32 = if name_at == 0 { NO_PARENT } else { e.parent_of(path[0..name_at - 1]) }
+    if kind is .Dir && (try std.text.from_utf8_slice(path)) is .Ok(key) {
+        e.dirs.insert(move key, e.recs.len().to_u32())
+    }
+    let off: u64 = e.bytes.len()
+    e.bytes.push_bytes(path)
+    e.recs.push(Rec { off: off.to_u32(), len: path.len().to_u32(), name_at: name_at.to_u32(), depth, parent, kind, ignored })
+}
+
+pub fn Entries.add_all(mut e: Entries, more: Entries) {
+    for i in 0..more.recs.len() {
+        let r: Rec = more.recs[i]
+        e.add(more.path(i), r.kind, r.ignored)
+    }
+}
+
+pub fn Entries.path(e: Entries, i: u64) -> [u8] {
+    let r: Rec = e.recs[i]
+    e.bytes.view_of()[r.off.to_u64()..r.off.to_u64() + r.len.to_u64()]
+}
+
+/// Whether `path` is `dir` itself or lies beneath it. The root is the empty `dir`.
+pub fn is_under(path: [u8], dir: [u8]) -> bool {
+    if dir.len() == 0 { return true }
+    if path.len() < dir.len() { return false }
+    for i in 0..dir.len() {
+        if path[i] != dir[i] { return false }
+    }
+    path.len() == dir.len() || path[dir.len()] == '/'
+}
+
+/// Whether `path` is an entry directly inside `dir`.
+pub fn is_child(path: [u8], name_at: u64, dir: [u8]) -> bool {
+    if dir.len() == 0 { return name_at == 0 }
+    name_at == dir.len() + 1 && is_under(path, dir)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Position of the entry with exactly this path.
+pub fn Entries.find(e: Entries, path: [u8]) -> Option<u64> {
+    let want: u32 = path.len().to_u32()
+    for i in 0..e.recs.len() {
+        if e.recs[i].len == want && bytes_eq(e.path(i), path) { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops the named entries directly inside `dir`, with everything beneath them.
+pub fn Entries.remove_children(mut e: Entries, dir: [u8], names: Set<str>) {
+    let from: u64 = if dir.len() == 0 { 0 } else { dir.len() + 1 }
+    let kept: Entries = Entries.new()
+    for i in 0..e.recs.len() {
+        let r: Rec = e.recs[i]
+        let path: [u8] = e.path(i)
+        let drop: bool = if path.len() > from && is_under(path, dir) {
+            let end: u64 = loop (at: u64 = from) {
+                if at == path.len() || path[at] == '/' { break at }
+                continue(at + 1)
+            }
+            names.contains(std.text.from_utf8_slice(path[from..end]) ?? "")
+        } else {
+            false
+        }
+        if !drop { kept.add(path, r.kind, r.ignored) }
+    }
+    e = move kept
+}
+
+/// Whether the index knows `path` as ignored: through the nearest directory above it that is
+/// indexed, or through its own entry. A path the index has never seen counts as not ignored.
+pub fn Entries.knows_ignored(e: Entries, path: str) -> bool {
+    let at: u64 = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) != '/' { continue }
+        if e.dirs.lookup(path[0..at]) is .Some(dir) {
+            if e.recs[dir.to_u64()].ignored { return true }
+            break
+        }
+    }
+    match e.find(std.bytes.of_str(path).view_of()) {
+        .Some(found) => e.recs[found].ignored,
+        .None => false,
+    }
+}

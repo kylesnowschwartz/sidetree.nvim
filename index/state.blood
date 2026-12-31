@@ -1,0 +1,128 @@
+/// What the reader, the walker, the watcher and the Git reader share, behind one lock, and the
+/// step that brings one indexed directory back in line with the disk.
+namespace sidetree_index
+
+pub struct State {
+    /// The opened root as the kernel spells it; empty before the first `open`.
+    pub root: str,
+    /// The user's global gitignore file, found once at start.
+    pub global_ignore: Option<str>,
+    /// Goes up by one at every `open`. Background work started for an older number is dropped.
+    pub generation: u64,
+    pub entries: Entries,
+    /// True while a walk of the whole root is running. The watcher holds its bookkeeping back
+    /// until it ends, so the two never add the same entry.
+    pub walking: bool,
+    pub status: GitStatus,
+    /// False until the first Git status of this root has been read.
+    pub status_ready: bool,
+    /// Ids of `git` requests that arrived before the first status was ready.
+    pub status_waiting: Vec<u64>,
+    pub closing: bool,
+}
+
+pub fn State.new(move global_ignore: Option<str>) -> State {
+    State {
+        root: "", global_ignore, generation: 0, entries: Entries.new(), walking: false, status: GitStatus.none(),
+        status_ready: false, status_waiting: [], closing: false,
+    }
+}
+
+/// A walk to run: fill the index of this generation from scratch (`replace: false`, entries
+/// appear as they are found) or rebuild it aside and swap it in (`replace: true`).
+pub struct ScanJob {
+    pub generation: u64,
+    pub place: Place,
+    pub replace: bool,
+}
+
+/// Writes one finished line to standard output. Lines from different tasks never interleave.
+pub fn State.place(s: State) -> Place {
+    Place { root: s.root.clone(), global_ignore: s.global_ignore.clone() }
+}
+
+pub fn emit(out: std.sync.Mutex<u64>, line: std.bytes.Bytes) needs { std.sys.Stdio } {
+    out.with { mut written: u64 =>
+        written += 1
+        std.sys.Stdio.write_out(line.view_of()) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("sidetree-index: cannot write to standard output"),
+        }
+    }
+}
+
+priv fn last_segment(path: [u8], name_at: u64) -> str {
+    std.text.from_utf8_slice(path[name_at..path.len()]) ?? ""
+}
+
+/// Makes the entries directly inside `dir` match `on_disk`. Whatever was added is also pushed
+/// onto `born`. Returns whether anything differed.
+priv fn apply_listing(mut entries: Entries, dir: str, on_disk: Map<str, Child>, mut born: Vec<Child>) -> bool {
+    let dir_bytes: Vec<u8> = std.bytes.of_str(dir)
+    let indexed: Map<str, Kind> = Map.new()
+    for at in 0..entries.recs.len() {
+        let r: Rec = entries.recs[at]
+        let path: [u8] = entries.path(at)
+        if is_child(path, r.name_at.to_u64(), dir_bytes.view_of()) {
+            indexed.insert(last_segment(path, r.name_at.to_u64()), r.kind)
+        }
+    }
+    let gone: Set<str> = Set.new()
+    for name in indexed.keys_view() {
+        let same: bool = match on_disk.get_view(name) {
+            .Some(child) => child.kind == (indexed.lookup(name) ?? Kind.File),
+            .None => false,
+        }
+        if !same { let _ = gone.insert(name.clone()) }
+    }
+    if gone.len() > 0 { entries.remove_children(dir_bytes.view_of(), gone) }
+    for name in on_disk.keys_view() {
+        if indexed.contains(name) && !gone.contains(name) { continue }
+        let .Some(child) = on_disk.get_view(name) else { continue }
+        entries.add(std.bytes.of_str(join_rel(dir, name)).view_of(), child.kind, child.ignored)
+        born.push(Child { name: name.clone(), kind: child.kind, ignored: child.ignored })
+    }
+    gone.len() > 0 || born.len() > 0
+}
+
+/// Compares the directory `dir` on disk with what the index holds for it, then adds and removes
+/// entries to match. New directories are walked in full. Returns whether anything differed.
+pub fn reconcile_dir(
+    state: std.sync.Mutex<State>, place: Place, generation: u64, dir: str,
+) -> bool needs { std.sys.Fs } {
+    let dir_bytes: Vec<u8> = std.bytes.of_str(dir)
+    let (known, ignored): (bool, bool) = state.with { mut s: State =>
+        if s.generation != generation { (false, false) }
+        else if dir.is_empty() { (true, false) }
+        else {
+            match s.entries.find(dir_bytes.view_of()) {
+                .Some(at) => (s.entries.recs[at].kind is .Dir, s.entries.recs[at].ignored),
+                .None => (false, false),
+            }
+        }
+    }
+    if !known { return false }
+    let on_disk: Map<str, Child> = Map.new()
+    let listed: Vec<Child> = read_dir(place, dir, ignored) catch { std.sys.IoError { .. } => return false }
+    for child in move listed {
+        // A `.git` directory is never indexed, at the root or in a nested repository.
+        if child.name == ".git" { continue }
+        on_disk.insert(child.name.clone(), move child)
+    }
+
+    let born: Vec<Child> = []
+    let differed: bool = state.with { mut s: State =>
+        if s.generation == generation { apply_listing(mut s.entries, dir, on_disk, mut born) } else { false }
+    }
+
+    for child in born {
+        if !(child.kind is .Dir) { continue }
+        let _ = scan_tree(place, join_rel(dir, child.name), child.ignored, { mut batch: Entries =>
+            state.with { mut s: State =>
+                let current: bool = s.generation == generation
+                if current { s.entries.add_all(batch) }
+                current
+            }
+        })
+    }
+    differed
+}

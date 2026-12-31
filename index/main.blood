@@ -1,0 +1,204 @@
+/// `sidetree-index`: the index process behind the sidetree.nvim file tree. Reads one JSON
+/// request per line on standard input and writes responses and events, one JSON object per
+/// line, on standard output. The contract is `doc/protocol.md`.
+namespace sidetree_index
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let state: std.sync.Mutex<State> = std.sync.Mutex.new(State.new(walk.resolve_global_ignore_env()))
+        let out: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+        let opens: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        let jobs: std.sync.Channel<ScanJob> = std.sync.Channel.new(0)
+        let wakes: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        scope {
+            let walker = fork { run_scans(state, out, jobs) }
+            let git_reader = fork { run_git(state, out, wakes) }
+            let watcher = fork { run_watch(state, out, opens, jobs, wakes) }
+            serve(state, out, opens, wakes)
+            state.with { mut s: State =>
+                s.closing = true
+                s.generation += 1
+            }
+            opens.close()
+            jobs.close()
+            wakes.close()
+            std.tasks.Task.join_ok(move watcher)
+            std.tasks.Task.join_ok(move walker)
+            std.tasks.Task.join_ok(move git_reader)
+        }
+        std.sync.Channel.release(move opens)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move wakes)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+        0
+    }
+}
+
+/// Reads requests until `close` or the end of input.
+priv fn serve(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>,
+    opens: std.sync.Channel<u64>, wakes: std.sync.Channel<u64>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    let matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    let timed: bool = std.sys.Env.var("SIDETREE_INDEX_LOG") is .Some(_)
+    while true {
+        let got: u64 = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return }
+        let from: u64 = 0
+        for at in 0..input.len() {
+            if input.view_of()[at] != '\n' { continue }
+            let line: [u8] = input.view_of()[from..at]
+            from = at + 1
+            if line.len() == 0 { continue }
+            if answer(parse_request(line), state, out, opens, wakes, mut matcher, timed) { return }
+        }
+        let rest: Vec<u8> = input.view_of()[from..input.len()].to_vec()
+        input.clear()
+        input.push_bytes(rest)
+    }
+}
+
+/// Answers one request. Returns true when the request was `close`.
+priv fn answer(
+    incoming: Incoming, state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>,
+    opens: std.sync.Channel<u64>, wakes: std.sync.Channel<u64>, mut matcher: fuzzy.Matcher, timed: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let id: u64 = incoming.id
+    match incoming.request {
+        .Err(why) => emit(out, error_line(id, why)),
+        .Ok(.Close) => {
+            emit(out, ok_line(id))
+            return true
+        },
+        .Ok(.Open { root }) => open_root(id, root, state, out, opens, wakes),
+        .Ok(.Git) => {
+            let line: Option<std.bytes.Bytes> = state.with { mut s: State =>
+                if s.root.is_empty() {
+                    .Some(error_line(id, "no root is open"))
+                } else if s.status_ready {
+                    .Some(git_line(id, s.status))
+                } else {
+                    s.status_waiting.push(id)
+                    .None
+                }
+            }
+            if line is .Some(ready) { emit(out, ready) }
+        },
+        .Ok(.List { dir }) => {
+            let line: std.bytes.Bytes = try { list_dir(id, dir, state)? } catch {
+                std.sys.IoError { .. } => error_line(id, "cannot read directory: $dir"),
+            }
+            emit(out, line)
+        },
+        .Ok(.Query { query }) => {
+            let started: u64 = std.sys.Clock.now()
+            let total: u64 = 0
+            let line: std.bytes.Bytes = state.with { mut s: State =>
+                if s.root.is_empty() {
+                    error_line(id, "no root is open")
+                } else {
+                    let ranked: Ranked = rank(s.entries, query, mut matcher)
+                    total = ranked.total
+                    query_line(id, s.entries, ranked, s.status)
+                }
+            }
+            emit(out, line)
+            if timed {
+                let us: u64 = (std.sys.Clock.now() - started) / 1000
+                let text: str = std.text.from_utf8_slice(query.text.view_of()) ?? "?"
+                std.sys.Stdio.eprintln("sidetree-index: query \"$text\" took $us us, $total matched")
+            }
+        },
+    }
+    false
+}
+
+priv fn open_root(
+    id: u64, root: str, state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>,
+    opens: std.sync.Channel<u64>, wakes: std.sync.Channel<u64>,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let is_dir: bool = try { std.sys.Fs.stat(root)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    // The watcher reports paths as the kernel spells them, so the root is kept in that spelling.
+    let spelled: Result<str, std.os.Errno> = try std.os.physical_path(root)
+    let .Ok(real) = spelled else {
+        emit(out, error_line(id, "cannot open root: $root"))
+        return
+    }
+    if !is_dir || real.len() < 2 {
+        emit(out, error_line(id, "root is not a directory that can be opened: $root"))
+        return
+    }
+    let dropped: Vec<u64> = []
+    let generation: u64 = state.with { mut s: State =>
+        s.generation += 1
+        s.root = real.clone()
+        s.entries.clear()
+        s.walking = true
+        s.status = GitStatus.none()
+        s.status_ready = false
+        dropped = std.mem.replace<Vec<u64>>(mut s.status_waiting, [])
+        s.generation
+    }
+    for waiting in dropped { emit(out, error_line(waiting, "another root was opened")) }
+    emit(out, ok_line(id))
+    let _ = opens.send(generation)
+    let _ = wakes.send(generation)
+}
+
+priv fn list_rank(item: ListItem) -> u8 {
+    if item.kind is .Dir || item.target is .Some(.Dir) { 0 } else { 1 }
+}
+
+/// What a symbolic link ends at, or `.None` when its target is missing. `Fs.stat` describes the
+/// link itself, so the target is found by asking the kernel for the path the link opens.
+priv fn link_target(path: str) -> Option<Kind> needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(real) = (try std.os.physical_path(path)) else { return .None }
+    try { .Some(Kind.of(std.sys.Fs.stat(real)?.kind)) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn list_dir(
+    id: u64, asked: str, state: std.sync.Mutex<State>,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir: str = if asked.ends_with("/") { asked[0..asked.len() - 1].clone() } else { asked.clone() }
+    if dir.starts_with("/") || dir == ".." || dir.starts_with("../") || dir.contains("/../") || dir.ends_with("/..") {
+        return error_line(id, "dir must be a path inside the root: $asked")
+    }
+    let dir_bytes: Vec<u8> = std.bytes.of_str(dir)
+    let (place, indexed): (Place, Option<bool>) = state.with { mut s: State =>
+        let known: Option<bool> = match s.entries.find(dir_bytes.view_of()) {
+            .Some(at) => .Some(s.entries.recs[at].ignored),
+            .None => .None,
+        }
+        (s.place(), known)
+    }
+    if place.root.is_empty() { return error_line(id, "no root is open") }
+    let inside_ignored: bool = if dir.is_empty() { false } else if in_git_dir(dir) { true } else {
+        indexed ?? dir_is_ignored(place, dir)
+    }
+    let children: Vec<Child> = read_dir(place, dir, inside_ignored)?
+    let items: Vec<ListItem> = Vec.with_capacity(children.len())
+    for child in children {
+        let rel: str = join_rel(dir, child.name)
+        let target: Option<Kind> = if child.kind is .Link {
+            link_target(join_rel(place.root, rel))
+        } else {
+            .None
+        }
+        items.push(ListItem { name: child.name.clone(), kind: child.kind, target, ignored: child.ignored, git: .None })
+    }
+    state.with { mut s: State =>
+        for item in mut items {
+            let rel: str = join_rel(dir, item.name)
+            item.git = if item.kind is .Dir { s.status.of_dir(rel) } else { s.status.of_file(rel) }
+        }
+    }
+    items.sort_by { (a: ListItem, b: ListItem) -> Ordering =>
+        let by_kind: Ordering = list_rank(a).cmp(list_rank(b))
+        if !(by_kind is .Equal) { return by_kind }
+        let folded: Ordering = std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+        if folded is .Equal { std.text.cmp(a.name, b.name) } else { folded }
+    }
+    list_line(id, dir, items)
+}

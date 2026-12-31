@@ -1,0 +1,225 @@
+namespace sidetree_index
+
+priv fn text(bytes: std.bytes.Bytes) -> str { bytes.to_str() ?? "?" }
+
+priv fn paths_of(e: Entries, ignored: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in 0..e.recs.len() {
+        if e.recs[at].ignored == ignored { out.push(std.text.from_utf8_slice(e.path(at)) ?? "?") }
+    }
+    out.sort()
+    out
+}
+
+/// A small work tree: one ignored directory, one nested ignore file, a link and a `.git`.
+priv fn plant(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+    std.sys.write_text(std.path.join(root, ".git/HEAD"), "ref: refs/heads/main\n")?
+    std.sys.Fs.make_dir_all(std.path.join(root, "src/deep"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "build/out"))?
+    std.sys.write_text(std.path.join(root, ".gitignore"), "build/\n")?
+    std.sys.write_text(std.path.join(root, "src/.gitignore"), "*.log\n")?
+    std.sys.write_text(std.path.join(root, "README.md"), "hello\n")?
+    std.sys.write_text(std.path.join(root, "src/main.c"), "int main;\n")?
+    std.sys.write_text(std.path.join(root, "src/trace.log"), "noise\n")?
+    std.sys.write_text(std.path.join(root, "src/deep/leaf.c"), "int leaf;\n")?
+    std.sys.write_text(std.path.join(root, "build/out/a.o"), "obj\n")?
+}
+
+priv fn place_at(root: str) -> Place { Place { root: root.clone(), global_ignore: .None } }
+
+priv fn scan_all(place: Place) -> Entries needs { std.sys.Fs } {
+    let all: Entries = Entries.new()
+    let _ = scan_tree(place, "", false, { mut batch: Entries =>
+        all.add_all(batch)
+        true
+    })
+    all
+}
+
+test "the walk labels ignored entries and stays out of .git" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sidetree-scan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        plant(tmp.path())?
+        let all: Entries = scan_all(place_at(tmp.path()))
+        assert paths_of(all, false) == [".gitignore", "README.md", "src", "src/.gitignore", "src/deep", "src/deep/leaf.c", "src/main.c"]
+        assert paths_of(all, true) == ["build", "build/out", "build/out/a.o", "src/trace.log"]
+        let .Some(at) = all.find(std.bytes.of_str("src/deep").view_of()) else { fail NotFound {} }
+        assert all.recs[at].kind is .Dir
+        assert all.recs[at].depth == 2
+    }
+}
+
+test "one directory is read with its ignore labels, and ignored directories are recognised" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sidetree-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        plant(tmp.path())?
+        let place: Place = place_at(tmp.path())
+        let seen: Vec<str> = []
+        for child in read_dir(place, "src", false)? {
+            seen.push("${child.name}:${child.kind.label()}:${child.ignored}")
+        }
+        seen.sort()
+        assert seen == [".gitignore:file:false", "deep:dir:false", "main.c:file:false", "trace.log:file:true"]
+        let top: Vec<str> = []
+        for child in read_dir(place, "", false)? {
+            if child.ignored { top.push(child.name.clone()) }
+        }
+        top.sort()
+        assert top == [".git", "build"]
+        assert dir_is_ignored(place, "build/out")
+        assert !dir_is_ignored(place, "src/deep")
+        assert in_git_dir(".git/refs") && in_git_dir("vendor/x/.git") && !in_git_dir(".github/workflows")
+    }
+}
+
+priv fn first_changes(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(std.path.join(root, "src/main.c"))?
+    std.sys.write_text(std.path.join(root, "src/other.c"), "int other;\n")?
+    std.sys.write_text(std.path.join(root, "src/more.log"), "noise\n")?
+    std.sys.Fs.make_dir_all(std.path.join(root, "src/fresh/inner"))?
+    std.sys.write_text(std.path.join(root, "src/fresh/inner/x.c"), "int x;\n")?
+}
+
+priv fn second_changes(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(std.path.join(root, "src/deep/leaf.c"))?
+    std.sys.Fs.remove(std.path.join(root, "src/deep"))?
+    // A nested repository: its `.git` must stay out of the index.
+    std.sys.Fs.make_dir_all(std.path.join(root, "src/.git/refs"))?
+    std.sys.write_text(std.path.join(root, "src/.git/HEAD"), "ref: refs/heads/main\n")?
+}
+
+test "bringing a directory back in line adds, removes and walks new directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sidetree-sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        plant(root)?
+        let place: Place = place_at(root)
+        let first: State = State.new(.None)
+        first.root = root.clone()
+        first.generation = 1
+        first.entries = scan_all(place)
+        let state: std.sync.Mutex<State> = std.sync.Mutex.new(move first)
+        assert !reconcile_dir(state, place, 1, "src")
+
+        assert (try first_changes(root)) is .Ok(_)
+        assert reconcile_dir(state, place, 1, "src")
+        assert !reconcile_dir(state, place, 2, "src")
+
+        assert (try second_changes(root)) is .Ok(_)
+        assert reconcile_dir(state, place, 1, "src")
+        let last: State = std.sync.Mutex.into_inner(move state)
+        assert paths_of(last.entries, false) == [
+            ".gitignore", "README.md", "src", "src/.gitignore", "src/fresh", "src/fresh/inner",
+            "src/fresh/inner/x.c", "src/other.c",
+        ]
+        assert paths_of(last.entries, true) == ["build", "build/out", "build/out/a.o", "src/more.log", "src/trace.log"]
+    }
+}
+
+test "requests are read, and bad ones name what is wrong" {
+    let open: Incoming = parse_request(b"{\"id\":1,\"op\":\"open\",\"root\":\"/abs/path\"}")
+    assert open.id == 1
+    assert open.request is .Ok(.Open { root }) && root == "/abs/path"
+    let query: Incoming = parse_request(b"{\"id\":2,\"op\":\"query\",\"text\":\"rea\",\"limit\":7,\"ignored\":true,\"kind\":\"dir\"}")
+    let .Ok(.Query { query: q }) = query.request else { fail NotFound {} }
+    assert q.text == std.bytes.of_str("rea") && q.limit == 7 && q.ignored && q.kind is .Dir
+    let plain: Incoming = parse_request(b"{\"id\":3,\"op\":\"query\",\"text\":\"x\"}")
+    let .Ok(.Query { query: d }) = plain.request else { fail NotFound {} }
+    assert d.limit == 50 && !d.ignored && d.kind is .Any
+    assert parse_request(b"{\"id\":4,\"op\":\"git\"}").request is .Ok(.Git)
+    assert parse_request(b"{\"id\":5,\"op\":\"close\"}").request is .Ok(.Close)
+    let garbage: Incoming = parse_request(b"hello there")
+    assert garbage.id == 0 && garbage.request is .Err(_)
+    let unknown: Incoming = parse_request(b"{\"id\":9,\"op\":\"dance\"}")
+    assert unknown.id == 9
+    assert unknown.request is .Err(why) && why == "unknown op: dance"
+    let missing: Incoming = parse_request(b"{\"id\":10,\"op\":\"open\"}")
+    assert missing.id == 10 && missing.request is .Err(_)
+    assert parse_request(b"{\"id\":11}").request is .Err(_)
+    assert parse_request(b"[1]").request is .Err(_)
+}
+
+test "responses and events are single JSON lines" {
+    assert text(ok_line(1)) == "{\"id\":1,\"ok\":true}\n"
+    assert text(error_line(0, "bad \"input\"")) == "{\"id\":0,\"error\":\"bad \\\"input\\\"\"}\n"
+    assert text(scan_event(false, 12000)) == "{\"event\":\"scan\",\"done\":false,\"count\":12000}\n"
+    assert text(changed_event(["lua/sidetree", ""])) == "{\"event\":\"changed\",\"dirs\":[\"lua/sidetree\",\"\"]}\n"
+    assert text(git_event()) == "{\"event\":\"git\"}\n"
+    assert text(changed_all_event()) == "{\"event\":\"changed\",\"all\":true}\n"
+
+    let status: GitStatus = GitStatus { repo: true, files: Map.new(), dirs: Map.new() }
+    status.record("docs/README.md", 'M')
+    status.record("docs/new.txt", '?')
+    assert text(git_line(4, status)) == "{\"id\":4,\"repo\":true,\"entries\":{\"docs/README.md\":\"M\",\"docs/new.txt\":\"?\"}}\n"
+    assert text(git_line(4, GitStatus.none())) == "{\"id\":4,\"repo\":false,\"entries\":{}}\n"
+
+    let e: Entries = Entries.new()
+    e.add(b"docs", .Dir, false)
+    e.add(b"docs/README.md", .File, false)
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    let ranked: Ranked = rank(e, Query { text: std.bytes.of_str("rea"), limit: 5, ignored: false, kind: .File }, mut m)
+    assert text(query_line(2, e, ranked, status)) == "{\"id\":2,\"total\":1,\"items\":[{\"path\":\"docs/README.md\",\"kind\":\"file\",\"positions\":[5,6,7],\"git\":\"M\"}]}\n"
+    let dirs: Ranked = rank(e, Query { text: std.bytes.of_str("doc"), limit: 5, ignored: false, kind: .Dir }, mut m)
+    assert text(query_line(3, e, dirs, status)) == "{\"id\":3,\"total\":1,\"items\":[{\"path\":\"docs\",\"kind\":\"dir\",\"positions\":[0,1,2],\"git\":\"M\"}]}\n"
+
+    let items: Vec<ListItem> = [
+        ListItem { name: "init.lua", kind: .File, target: .None, ignored: false, git: .Some('M') },
+        ListItem { name: "sub", kind: .Dir, target: .None, ignored: false, git: .None },
+        ListItem { name: "link", kind: .Link, target: .Some(.Dir), ignored: true, git: .None },
+    ]
+    assert text(list_line(3, "lua/sidetree", items)) == "{\"id\":3,\"dir\":\"lua/sidetree\",\"items\":[{\"name\":\"init.lua\",\"kind\":\"file\",\"ignored\":false,\"git\":\"M\"},{\"name\":\"sub\",\"kind\":\"dir\",\"ignored\":false},{\"name\":\"link\",\"kind\":\"link\",\"target_kind\":\"dir\",\"ignored\":true}]}\n"
+}
+
+test "git codes: unstaged wins over staged, and a directory takes its most significant change" {
+    let staged: git.status.Entry = git.status.Entry { path: "a", index: .Added, worktree: .Unchanged, conflict: .None }
+    assert status_code(staged) == .Some('A')
+    let both: git.status.Entry = git.status.Entry { path: "a", index: .Added, worktree: .Modified, conflict: .None }
+    assert status_code(both) == .Some('M')
+    let gone: git.status.Entry = git.status.Entry { path: "a", index: .Unchanged, worktree: .Deleted, conflict: .None }
+    assert status_code(gone) == .Some('D')
+    let fight: git.status.Entry = git.status.Entry { path: "a", index: .Modified, worktree: .Modified, conflict: .BothModified }
+    assert status_code(fight) == .Some('U')
+    let fresh: git.status.Entry = git.status.Entry { path: "a", index: .Unchanged, worktree: .Untracked, conflict: .None }
+    assert status_code(fresh) == .Some('?')
+    let hidden: git.status.Entry = git.status.Entry { path: "a", index: .Unchanged, worktree: .Ignored, conflict: .None }
+    assert status_code(hidden) == .None
+
+    let status: GitStatus = GitStatus { repo: true, files: Map.new(), dirs: Map.new() }
+    status.record("a/b/new.txt", '?')
+    status.record("a/b/edit.txt", 'M')
+    status.record("a/add.txt", 'A')
+    assert status.of_dir("a") == .Some('M') && status.of_dir("a/b") == .Some('M')
+    assert status.of_file("a/add.txt") == .Some('A') && status.of_file("a/none.txt") == .None
+    let other: GitStatus = GitStatus { repo: true, files: Map.new(), dirs: Map.new() }
+    other.record("a/b/new.txt", '?')
+    assert !status.same(other) && status.same(status)
+}
+
+test "entries can be found and dropped by directory" {
+    let e: Entries = Entries.new()
+    for path in ["a", "a/x", "a/x/1", "a/xy", "a/y", "b"] { e.add(std.bytes.of_str(path).view_of(), .File, false) }
+    assert e.find(b"a/x/1") == .Some(2) && e.find(b"a/z") == .None
+    let names: Set<str> = Set.new()
+    let _ = names.insert("x")
+    e.remove_children(b"a", names)
+    assert paths_of(e, false) == ["a", "a/xy", "a/y", "b"]
+    assert is_child(b"a/y", 2, b"a") && !is_child(b"a/y/z", 4, b"a") && is_child(b"b", 0, b"")
+    assert is_under(b"a/y", b"a") && !is_under(b"ab", b"a")
+}
+
+test "the index knows which paths are ignored, also ones it has not seen below an ignored directory" {
+    let e: Entries = Entries.new()
+    e.add(b"src", .Dir, false)
+    e.add(b"src/main.c", .File, false)
+    e.add(b"src/trace.log", .File, true)
+    e.add(b"logs", .Dir, true)
+    e.add(b"logs/dev.log", .File, true)
+    e.add(b"top.log", .File, true)
+    assert e.knows_ignored("logs/dev.log") && e.knows_ignored("logs/new/deeper/x.log")
+    assert e.knows_ignored("src/trace.log") && e.knows_ignored("top.log")
+    assert !e.knows_ignored("src/main.c") && !e.knows_ignored("src/new.c") && !e.knows_ignored("new.c")
+}

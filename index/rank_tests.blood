@@ -1,0 +1,165 @@
+namespace sidetree_index
+
+priv fn sample() -> Entries {
+    let e: Entries = Entries.new()
+    let dirs: Vec<str> = [
+        "a", "a/b", "docs", "docs/guide", "lua", "lua/custom", "lua/custom/plugins", "readers",
+        "src", "src/deep", "src/deep/er", "src/deep/er/still", "themes", ".claude", "plug",
+    ]
+    for d in dirs { e.add(std.bytes.of_str(d).view_of(), .Dir, false) }
+    let files: Vec<str> = [
+        "a/b/.gitignore",
+        "docs/README.md",
+        "docs/guide/README.md",
+        "readers/x.txt",
+        "readers/csv.rb",
+        "src/thread.rb",
+        ".gitignore",
+        "README.md",
+        "CLAUDE.md",
+        "docs/claude-notes.md",
+        ".zshrc",
+        "themes/beat-pulse-background.json",
+        "themes/package.json",
+        "src/deep/er/still/initialize_things.lua",
+        "lua/custom/plugins/init.lua",
+        "init.lua",
+        "lua/custom/keymaps.lua",
+        "Makefile",
+        "src/makefile_helper.rb",
+        "plug/other.lua",
+        "node_modules.txt",
+    ]
+    for f in files { e.add(std.bytes.of_str(f).view_of(), .File, false) }
+    e.add(std.bytes.of_str("build/README.md").view_of(), .File, true)
+    e.add(std.bytes.of_str("current").view_of(), .Link, false)
+    e
+}
+
+priv fn ask_as(text: str, kind: KindFilter, ignored: bool, limit: u64) -> Vec<str> {
+    let e: Entries = sample()
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    let got: Ranked = rank(e, Query { text: std.bytes.of_str(text), limit, ignored, kind }, mut m)
+    let out: Vec<str> = []
+    for h in got.hits { out.push(std.text.from_utf8_slice(e.path(h.at)) ?? "?") }
+    out
+}
+
+priv fn ask(text: str) -> Vec<str> { ask_as(text, .File, false, 50) }
+
+priv fn place(got: Vec<str>, path: str) -> u64 {
+    for i in 0..got.len() {
+        if got[i] == path { return i }
+    }
+    std.u64.MAX
+}
+
+test "gitig puts the root .gitignore above a nested one" {
+    let got = ask("gitig")
+    assert got[0] == ".gitignore"
+    assert got[1] == "a/b/.gitignore"
+}
+
+test "rea puts the root README above nested ones and above directory-only matches" {
+    let got = ask("rea")
+    assert got[0] == "README.md"
+    assert got[1] == "docs/README.md"
+    assert got[2] == "docs/guide/README.md"
+    assert place(got, "src/thread.rb") > 2
+    assert place(got, "readers/x.txt") > place(got, "src/thread.rb")
+    assert place(got, "readers/x.txt") != std.u64.MAX
+}
+
+test "claude puts CLAUDE.md first, also when directories are wanted" {
+    assert ask("claude")[0] == "CLAUDE.md"
+    let any = ask_as("claude", .Any, false, 50)
+    assert any[0] == "CLAUDE.md"
+    assert any[1] == ".claude"
+}
+
+test "zshrc finds .zshrc" {
+    assert ask("zshrc")[0] == ".zshrc"
+}
+
+test "pkgjs prefers package.json" {
+    let got = ask("pkgjs")
+    assert got[0] == "themes/package.json"
+    assert got[1] == "themes/beat-pulse-background.json"
+}
+
+test "init prefers the root file, then the nested exact name, then a deep prefix" {
+    let got = ask("init")
+    assert got[0] == "init.lua"
+    assert got[1] == "lua/custom/plugins/init.lua"
+    assert got[2] == "src/deep/er/still/initialize_things.lua"
+}
+
+test "an uppercase letter in the query is case-sensitive" {
+    let lower = ask("makefile")
+    assert lower[0] == "Makefile"
+    assert place(lower, "src/makefile_helper.rb") == 1
+    let upper = ask("Makefile")
+    assert upper.len() == 1
+    assert upper[0] == "Makefile"
+    assert ask("README").len() == 3
+    assert ask("ReadMe").len() == 0
+}
+
+test "a query with a slash matches across directory and name" {
+    let got = ask("plug/init")
+    assert got[0] == "lua/custom/plugins/init.lua"
+    assert place(got, "init.lua") == std.u64.MAX
+    let nested = ask("cust/key")
+    assert nested[0] == "lua/custom/keymaps.lua"
+    let trailing = ask("plug/")
+    assert place(trailing, "plug/other.lua") == 0
+    assert place(trailing, "lua/custom/plugins/init.lua") == 1
+}
+
+test "ignored entries appear only when asked for" {
+    assert place(ask("rea"), "build/README.md") == std.u64.MAX
+    assert place(ask_as("rea", .File, true, 50), "build/README.md") != std.u64.MAX
+}
+
+test "kind narrows to directories, and file includes links" {
+    let dirs = ask_as("read", .Dir, false, 50)
+    assert dirs.len() == 1
+    assert dirs[0] == "readers"
+    assert ask("current")[0] == "current"
+    assert ask_as("current", .Dir, false, 50).len() == 0
+}
+
+test "an empty query returns nothing, and the limit caps the list but not the total" {
+    assert ask("").len() == 0
+    let e: Entries = sample()
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    let got: Ranked = rank(e, Query { text: std.bytes.of_str("e"), limit: 3, ignored: false, kind: .Any }, mut m)
+    assert got.hits.len() == 3
+    assert got.total > 3
+}
+
+test "positions are byte offsets into the path" {
+    let e: Entries = sample()
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    let got: Ranked = rank(e, Query { text: std.bytes.of_str("rea"), limit: 5, ignored: false, kind: .File }, mut m)
+    assert got.hits[1].positions == [5, 6, 7]
+    let dotted: Ranked = rank(e, Query { text: std.bytes.of_str("gitig"), limit: 5, ignored: false, kind: .File }, mut m)
+    assert dotted.hits[0].positions == [1, 2, 3, 4, 5]
+    let split: Ranked = rank(e, Query { text: std.bytes.of_str("plug/init"), limit: 5, ignored: false, kind: .File }, mut m)
+    assert split.hits[0].positions == [11, 12, 13, 14, 19, 20, 21, 22]
+    let scattered: Ranked = rank(e, Query { text: std.bytes.of_str("pkgjs"), limit: 5, ignored: false, kind: .File }, mut m)
+    assert scattered.hits[0].positions == [7, 10, 12, 15, 16]
+}
+
+test "letters scattered across several directories are not a match" {
+    assert ask("lcp").len() == 0
+    assert ask("src/thr")[0] == "src/thread.rb"
+    assert ask("sdes/init").len() == 0
+    let under = ask("custom")
+    assert under[0] == "lua/custom/keymaps.lua"
+    assert under[1] == "lua/custom/plugins/init.lua"
+    assert under.len() == 2
+    let two = ask("lua/plug")
+    assert two.len() == 1
+    assert two[0] == "lua/custom/plugins/init.lua"
+}

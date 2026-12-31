@@ -1,0 +1,305 @@
+/// The three background tasks: the walker that fills the index, the watcher that keeps it
+/// current, and the reader of Git status. Each waits on its own channel, so none of them holds
+/// up another or the request reader.
+namespace sidetree_index
+
+priv const MS: u64 = 1_000_000
+/// Least time between two `scan` or two `changed` events.
+priv const EVENT_GAP: u64 = 100 * MS
+/// Least time between two readings of Git status.
+priv const GIT_GAP: u64 = 300 * MS
+/// Above this many changed directories in one batch the whole root is walked again instead.
+priv const MANY_DIRS: u64 = 200
+
+// ---- walker ----
+
+pub fn run_scans(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>, jobs: std.sync.Channel<ScanJob>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    while true {
+        let job: ScanJob = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if job.replace { rescan(state, out, job) } else { first_scan(state, out, job) }
+    }
+}
+
+priv fn first_scan(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>, job: ScanJob,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let reported: u64 = started
+    let finished: bool = scan_tree(job.place, "", false, { mut batch: Entries =>
+        let count: u64 = state.with { mut s: State =>
+            if s.generation == job.generation {
+                s.entries.add_all(batch)
+                s.entries.len()
+            } else {
+                std.u64.MAX
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if count != std.u64.MAX && now - reported >= EVENT_GAP {
+            reported = now
+            emit(out, scan_event(false, count))
+        }
+        count != std.u64.MAX
+    })
+    if !finished { return }
+    let count: u64 = state.with { mut s: State =>
+        s.walking = false
+        s.entries.len()
+    }
+    emit(out, scan_event(true, count))
+    let ms: u64 = (std.sys.Clock.now() - started) / MS
+    std.sys.Stdio.eprintln("sidetree-index: scanned $count entries in $ms ms")
+}
+
+/// Walks the root again into a fresh list and swaps it in, so queries keep working meanwhile.
+priv fn rescan(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>, job: ScanJob,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let fresh: Entries = Entries.new()
+    let _ = scan_tree(job.place, "", false, { mut batch: Entries =>
+        fresh.add_all(batch)
+        state.with { mut s: State => s.generation == job.generation }
+    })
+    let swapped: bool = state.with { mut s: State =>
+        let current: bool = s.generation == job.generation
+        if current {
+            s.entries = std.mem.replace<Entries>(mut fresh, Entries.new())
+            s.walking = false
+        }
+        current
+    }
+    if swapped { emit(out, changed_all_event()) }
+}
+
+// ---- Git status ----
+
+pub fn run_git(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>, wakes: std.sync.Channel<u64>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let read_at: u64 = 0
+    while true {
+        let _ = wakes.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let since: u64 = std.sys.Clock.now() - read_at
+        if read_at > 0 && since < GIT_GAP { std.time.sleep(std.time.nanos(GIT_GAP - since)) }
+        while wakes.try_recv() is .Ok(_) {}
+        let (place, generation): (Place, u64) = state.with { mut s: State => (s.place(), s.generation) }
+        if place.root.is_empty() { continue }
+        let started: u64 = std.sys.Clock.now()
+        read_at = started
+        let status: GitStatus = try { read_git_status(place)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("sidetree-index: could not read Git status (file error)")
+                GitStatus.none()
+            },
+            e => {
+                std.sys.Stdio.eprintln("sidetree-index: could not read Git status: $e")
+                GitStatus.none()
+            },
+        }
+        let ms: u64 = (std.sys.Clock.now() - started) / MS
+        std.sys.Stdio.eprintln("sidetree-index: read Git status in $ms ms, ${status.files.len()} changed")
+        let answers: Vec<std.bytes.Bytes> = []
+        // The event goes out for the first reading of a root and whenever a reading differs.
+        let news: bool = state.with { mut s: State =>
+            if s.generation != generation || s.closing {
+                false
+            } else {
+                let news: bool = !s.status_ready || !s.status.same(status)
+                s.status = std.mem.replace<GitStatus>(mut status, GitStatus.none())
+                s.status_ready = true
+                for id in s.status_waiting { answers.push(git_line(id, s.status)) }
+                s.status_waiting.clear()
+                news
+            }
+        }
+        for line in answers { emit(out, line) }
+        if news { emit(out, git_event()) }
+    }
+}
+
+// ---- watcher ----
+
+/// Paths touched in one batch are checked against the index up to this many; past it the Git
+/// status is simply read again.
+priv const MANY_TOUCHED: u64 = 16
+
+/// What one batch of watcher events asks for.
+priv struct Pending {
+    priv dirs: Set<str>,
+    /// Git's own index or `HEAD` changed.
+    priv git: bool,
+    /// Work tree paths that changed; Git status is read again unless all of them are ignored.
+    priv touched: Set<str>,
+    priv rules: bool,
+}
+
+/// The two files of the repository's Git directory whose change means the status changed.
+/// Both are empty outside a work tree. For a linked work tree, or a root below the top of the
+/// repository, they lie outside the root.
+priv struct GitFiles {
+    priv dir: str,
+    priv index: str,
+    priv head: str,
+}
+
+priv fn git_files(root: str) -> GitFiles needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let none: GitFiles = GitFiles { dir: "", index: "", head: "" }
+    let found: Option<git.Repo> = try { .Some(git.discover(root)?) } catch {
+        std.sys.IoError { .. } => .None,
+        git.Error.NotARepo => .None,
+        e => {
+            std.sys.Stdio.eprintln("sidetree-index: cannot find the Git directory: $e")
+            .None
+        },
+    }
+    let .Some(repo) = found else { return none }
+    if repo.bare { return none }
+    // The watcher reports paths as the kernel spells them.
+    let dir: str = match try std.os.physical_path(repo.git_dir) {
+        .Ok(real) => real,
+        .Err(_) => repo.git_dir.clone(),
+    }
+    GitFiles { index: "$dir/index", head: "$dir/HEAD", dir }
+}
+
+priv fn inside(path: str, dir: str) -> bool {
+    path.len() > dir.len() + 1 && path.starts_with(dir) && path.byte(dir.len()) == '/'
+}
+
+priv fn parent_of(rel: str) -> str {
+    let at: u64 = rel.len()
+    while at > 0 {
+        at -= 1
+        if rel.byte(at) == '/' { return rel[0..at].clone() }
+    }
+    ""
+}
+
+priv fn note_event(event: watch.Event, root: str, files: GitFiles, mut pending: Pending) {
+    if !files.dir.is_empty() && (event.path == files.index || event.path == files.head) {
+        pending.git = true
+        return
+    }
+    if !inside(event.path, root) { return }
+    let rel: str = event.path[root.len() + 1..event.path.len()].clone()
+    if in_git_dir(rel) {
+        if rel == ".git/info/exclude" { pending.rules = true }
+        return
+    }
+    let parent: str = parent_of(rel)
+    let name: str = if parent.is_empty() { rel.clone() } else { rel[parent.len() + 1..rel.len()].clone() }
+    if name == ".gitignore" || name == ".ignore" { pending.rules = true }
+    if !(event.kind is .Update) { let _ = pending.dirs.insert(move parent) }
+    let _ = pending.touched.insert(move rel)
+}
+
+/// Whether the paths touched in a batch call for a fresh Git status: any of them is not known
+/// to be ignored, or there are too many to check.
+priv fn touches_tracked(entries: Entries, touched: Set<str>) -> bool {
+    if touched.len() > MANY_TOUCHED { return true }
+    for path in touched.items_view() {
+        if !entries.knows_ignored(path) { return true }
+    }
+    false
+}
+
+pub fn run_watch(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>,
+    opens: std.sync.Channel<u64>, jobs: std.sync.Channel<ScanJob>, wakes: std.sync.Channel<u64>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let waiting: bool = true
+    while true {
+        if waiting {
+            let _ = opens.recv() catch { std.sync.ChannelClosed { .. } => break }
+        }
+        while opens.try_recv() is .Ok(_) {}
+        let (place, generation, closing): (Place, u64, bool) = state.with { mut s: State => (s.place(), s.generation, s.closing) }
+        if closing { break }
+        waiting = watch_root(state, out, jobs, wakes, place, generation)
+    }
+}
+
+/// Watches one root until another is opened or the process closes. Returns true when it ended
+/// because watching failed, so the caller waits for the next `open` instead of trying again.
+priv fn watch_root(
+    state: std.sync.Mutex<State>, out: std.sync.Mutex<u64>,
+    jobs: std.sync.Channel<ScanJob>, wakes: std.sync.Channel<u64>, place: Place, generation: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let config: watch.Config = watch.Config.new()
+    let opened: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(move config)
+    let w: watch.Watch = match move opened {
+        .Ok(found) => found,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("sidetree-index: cannot start the file watcher")
+            let _ = jobs.send(ScanJob { generation, place: place.clone(), replace: false })
+            return true
+        },
+    }
+    defer watch.Watch.close(move w)
+    let root: str = place.root.clone()
+    let attached: bool = w.attach(root) is .Some(_)
+    if !attached { std.sys.Stdio.eprintln("sidetree-index: cannot watch $root") }
+    // The walk starts only now, so nothing created after it passes a directory goes unseen.
+    let _ = jobs.send(ScanJob { generation, place: place.clone(), replace: false })
+    if !attached { return true }
+    let files: GitFiles = git_files(root)
+    if !files.dir.is_empty() && !inside(files.dir, root) && w.attach(files.dir) is .None {
+        std.sys.Stdio.eprintln("sidetree-index: cannot watch ${files.dir}")
+    }
+
+    let pending: Pending = Pending { dirs: Set.new(), git: false, touched: Set.new(), rules: false }
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let told: u64 = 0
+    while true {
+        let _ = w.next_batch(mut batch, 100) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("sidetree-index: the file watcher stopped")
+                return true
+            },
+        }
+        for event in batch { note_event(event, root, files, mut pending) }
+        batch.clear()
+        if w.take_overflow(mut overflows) > 0 {
+            overflows.clear()
+            pending.rules = true
+            pending.git = true
+        }
+        // An ignore file changed, or too much changed to follow: walk the whole root again.
+        let rewalk: bool = pending.rules || pending.dirs.len() > MANY_DIRS
+        let (current, walking, wake): (bool, bool, bool) = state.with { mut s: State =>
+            let current: bool = s.generation == generation && !s.closing
+            let walking: bool = s.walking
+            if current && rewalk && !walking { s.walking = true }
+            (current, walking, pending.git || touches_tracked(s.entries, pending.touched))
+        }
+        if !current { return false }
+        pending.git = false
+        if pending.touched.len() > 0 { pending.touched = Set.new() }
+        if wake { let _ = wakes.send(generation) }
+        if walking { continue }
+        if rewalk {
+            pending.rules = false
+            pending.dirs = Set.new()
+            let _ = jobs.send(ScanJob { generation, place: place.clone(), replace: true })
+            continue
+        }
+        let now: u64 = std.sys.Clock.now()
+        if pending.dirs.len() == 0 || now - told < EVENT_GAP { continue }
+        // Parents before children: a new directory is walked in full by its parent's turn.
+        let dirs: Vec<str> = pending.dirs.items_view().to_vec()
+        pending.dirs = Set.new()
+        dirs.sort_by { (a: str, b: str) -> Ordering => a.len().cmp(b.len()) }
+        let changed: Vec<str> = []
+        for dir in dirs {
+            if reconcile_dir(state, place, generation, dir) { changed.push(dir.clone()) }
+        }
+        if changed.len() > 0 {
+            emit(out, changed_event(changed))
+            told = std.sys.Clock.now()
+        }
+    }
+    false
+}

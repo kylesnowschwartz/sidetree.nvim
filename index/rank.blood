@@ -1,0 +1,381 @@
+/// Ranks indexed paths against what the user typed.
+///
+/// A path matches through its name (last segment) or, failing that, through the names of the
+/// directories it lies in. A name match always sorts before a directory-only match. Matches fall
+/// in four tiers (exact, prefix, substring, scattered), and depth is weighed against the tier so
+/// that a shallow entry beats a deep one of the same or the neighbouring tier.
+///
+/// A query with `/` is cut into segments. The last one is matched against the name and the
+/// others against directory names, in order. Each segment has to match inside one path segment:
+/// letters scattered across several directories never count as a match.
+namespace sidetree_index
+
+@derive(Copy, Eq, Show)
+pub enum KindFilter { File, Dir, Any }
+
+pub struct Query {
+    pub text: Vec<u8>,
+    pub limit: u64,
+    pub ignored: bool,
+    pub kind: KindFilter,
+}
+
+pub struct Hit {
+    /// Position of the entry in `Entries`.
+    pub at: u64,
+    /// Byte offsets into the path of the matched characters, ascending.
+    pub positions: Vec<u64>,
+}
+
+pub struct Ranked {
+    pub total: u64,
+    pub hits: Vec<Hit>,
+}
+
+/// One tier step is worth this many levels of depth.
+priv const TIER_WEIGHT: u64 = 3
+/// Levels of depth below this many stop costing more.
+priv const DEPTH_CAP: u64 = 5
+/// Added to the cost of an entry that matches only through its directories.
+priv const PATH_ONLY: u64 = 100
+
+priv const TIER_EXACT: u64 = 0
+priv const TIER_PREFIX: u64 = 1
+priv const TIER_SUBSTRING: u64 = 2
+priv const TIER_SCATTERED: u64 = 3
+
+@derive(Copy)
+priv struct NameMatch {
+    priv tier: u64,
+    /// Offset inside the name where a contiguous match starts (tiers 0 to 2).
+    priv start: u64,
+    /// Whether a leading `.` of the name was skipped to get this match.
+    priv dot: bool,
+    priv score: i64,
+}
+
+@derive(Copy)
+priv struct Candidate {
+    priv key: u64,
+    priv at: u64,
+}
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn same(a: u8, b: u8, fold: bool) -> bool {
+    if fold { lower(a) == lower(b) } else { a == b }
+}
+
+priv fn matches_at(hay: [u8], at: u64, needle: [u8], fold: bool) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for i in 0..needle.len() {
+        if !same(hay[at + i], needle[i], fold) { return false }
+    }
+    true
+}
+
+priv fn find_in(hay: [u8], needle: [u8], fold: bool) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    for at in 0..=(hay.len() - needle.len()) {
+        if matches_at(hay, at, needle, fold) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+/// Whether a match starting at `at` begins a word: at the start, after a separator, or at a
+/// lowercase-to-uppercase step.
+priv fn starts_word(hay: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let before: u8 = hay[at - 1]
+    if !is_word_char(before) { return true }
+    let here: u8 = hay[at]
+    before >= 'a' && before <= 'z' && here >= 'A' && here <= 'Z'
+}
+
+/// How `needle` matches one path segment, or `.None`. `want_score` is false when the caller already
+/// knows a scattered match could not reach the result list, which skips the costly scoring.
+priv fn match_name(
+    name: [u8], needle: [u8], fold: fuzzy.CaseFold, want_score: bool, mut m: fuzzy.Matcher,
+) -> Option<NameMatch> {
+    let folding: bool = fold is .Fold
+    let dot: bool = name.len() > 1 && name[0] == '.' && needle.len() > 0 && needle[0] != '.'
+    let skip: u64 = if dot { 1 } else { 0 }
+    let base: [u8] = name[skip..name.len()]
+    if needle.len() > base.len() { return .None }
+    if matches_at(base, 0, needle, folding) {
+        let stem_len: u64 = loop (i: u64 = base.len()) {
+            if i <= 1 { break base.len() }
+            if base[i - 1] == '.' { break i - 1 }
+            continue(i - 1)
+        }
+        let exact: bool = needle.len() == base.len() || needle.len() == stem_len
+        return .Some(NameMatch { tier: if exact { TIER_EXACT } else { TIER_PREFIX }, start: skip, dot, score: 0 })
+    }
+    if find_in(base, needle, folding) is .Some(at) {
+        let score: i64 = (if starts_word(base, at) { 1000i64 } else { 0i64 }) - at.to_i64()
+        return .Some(NameMatch { tier: TIER_SUBSTRING, start: skip + at, dot, score })
+    }
+    if !fuzzy.is_subseq(needle, base, fold) { return .None }
+    let score: i64 = if want_score { m.score_only_folded(needle, base, fold) ?? 0 } else { 0 }
+    .Some(NameMatch { tier: TIER_SCATTERED, start: skip, dot, score })
+}
+
+/// Packs the sort order into one number, smaller is better: cost (tier weighed against depth),
+/// then tier, then whether a leading dot was skipped, then score (higher first), then path length.
+priv fn sort_key(cost: u64, tier: u64, dot: bool, score: i64, path_len: u64) -> u64 {
+    let clamped: i64 = std.num.clamp<i64>(score + 1_000_000, 0, 16_777_215)
+    let inverted: u64 = 16_777_215 - clamped.to_u64()
+    let len: u64 = std.num.min<u64>(path_len, 65_535)
+    let d: u64 = if dot { 1 } else { 0 }
+    (std.num.min<u64>(cost, 255) << 48) | (tier << 44) | (d << 40) | (inverted << 16) | len
+}
+
+priv fn depth_cost(depth: u32) -> u64 {
+    std.num.min<u64>(depth.to_u64() - 1, DEPTH_CAP)
+}
+
+priv fn path_less(a: [u8], b: [u8]) -> bool {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+priv fn better(e: Entries, a: Candidate, b: Candidate) -> bool {
+    if a.key != b.key { return a.key < b.key }
+    path_less(e.path(a.at), e.path(b.at))
+}
+
+/// Keeps the best `limit` candidates in order, best first.
+priv fn offer(e: Entries, mut best: Vec<Candidate>, limit: u64, c: Candidate) {
+    if best.len() == limit {
+        if !better(e, c, best[limit - 1]) { return }
+        best.truncate(limit - 1)
+    }
+    best.push(c)
+    let i: u64 = best.len() - 1
+    while i > 0 && better(e, c, best[i - 1]) {
+        best.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Whether a candidate with this cost and tier could still enter a full list.
+priv fn could_enter(best: Vec<Candidate>, limit: u64, cost: u64, tier: u64) -> bool {
+    if best.len() < limit { return true }
+    sort_key(cost, tier, false, 15_000_000, 0) <= best[limit - 1].key
+}
+
+priv fn kind_wanted(filter: KindFilter, kind: Kind) -> bool {
+    match filter {
+        .Any => true,
+        .Dir => kind is .Dir,
+        .File => !(kind is .Dir),
+    }
+}
+
+/// The query split at its last `/`: what must match the directories and what must match the name.
+@derive(Copy)
+priv struct Parts {
+    priv dir: [u8],
+    priv name: [u8],
+}
+
+priv fn split_query(text: [u8]) -> Parts {
+    let from: u64 = loop (i: u64 = 0) {
+        if i < text.len() && text[i] == '/' { continue(i + 1) }
+        if i + 1 < text.len() && text[i] == '.' && text[i + 1] == '/' { continue(i + 2) }
+        break i
+    }
+    let rest: [u8] = text[from..text.len()]
+    let cut: u64 = loop (i: u64 = rest.len()) {
+        if i == 0 { break rest.len() }
+        if rest[i - 1] == '/' { break i - 1 }
+        continue(i - 1)
+    }
+    if cut == rest.len() {
+        Parts { dir: rest[0..0], name: rest }
+    } else {
+        Parts { dir: rest[0..cut], name: rest[cut + 1..rest.len()] }
+    }
+}
+
+priv fn dir_part(path: [u8], name_at: u64) -> [u8] {
+    if name_at == 0 { path[0..0] } else { path[0..name_at - 1] }
+}
+
+/// Matches each `/`-separated segment of `query` against a directory name of `dirs` (a path
+/// without its last segment), in order. Returns the sum of the tiers, or `.None` when a segment
+/// finds no directory. With `greedy` each segment takes the best-matching directory still
+/// ahead of it; without, the first that matches at all. With `mark` the matched offsets are
+/// added to `marks`.
+priv fn match_dirs_by(
+    dirs: [u8], query: [u8], fold: fuzzy.CaseFold, greedy: bool, mark: bool, mut marks: Vec<u64>, mut m: fuzzy.Matcher,
+) -> Option<u64> {
+    let sum: u64 = 0
+    let dir_from: u64 = 0
+    let from: u64 = 0
+    while from < query.len() {
+        let to: u64 = segment_end(query, from)
+        let wanted: [u8] = query[from..to]
+        from = to + 1
+        if wanted.len() == 0 { continue }
+        let best: Option<(NameMatch, u64, u64)> = .None
+        let at: u64 = dir_from
+        while at < dirs.len() {
+            let end: u64 = segment_end(dirs, at)
+            if match_name(dirs[at..end], wanted, fold, false, mut m) is .Some(found) {
+                let better: bool = match best {
+                    .Some((held, _, _)) => found.tier < held.tier,
+                    .None => true,
+                }
+                if better { best = .Some((found, at, end)) }
+                if !greedy || found.tier == TIER_EXACT { break }
+            }
+            at = end + 1
+        }
+        let .Some((found, at, end)) = best else { return .None }
+        sum += found.tier
+        dir_from = end + 1
+        if mark { mark_segment(dirs[at..end], at, wanted, found, fold, mut marks, mut m) }
+    }
+    .Some(sum)
+}
+
+priv fn match_dirs(
+    dirs: [u8], query: [u8], fold: fuzzy.CaseFold, mark: bool, mut marks: Vec<u64>, mut m: fuzzy.Matcher,
+) -> Option<u64> {
+    if dirs.len() == 0 { return .None }
+    let kept: u64 = marks.len()
+    if match_dirs_by(dirs, query, fold, true, mark, mut marks, mut m) is .Some(sum) { return .Some(sum) }
+    marks.truncate(kept)
+    match_dirs_by(dirs, query, fold, false, mark, mut marks, mut m)
+}
+
+priv fn segment_end(path: [u8], from: u64) -> u64 {
+    loop (at: u64 = from) {
+        if at == path.len() || path[at] == '/' { break at }
+        continue(at + 1)
+    }
+}
+
+/// Adds to `out` the offsets that `found` covers in a segment starting at `base` in its path.
+priv fn mark_segment(
+    segment: [u8], base: u64, wanted: [u8], found: NameMatch, fold: fuzzy.CaseFold, mut out: Vec<u64>, mut m: fuzzy.Matcher,
+) {
+    if found.tier == TIER_SCATTERED {
+        let inner: Vec<u64> = []
+        let _ = m.match_indices_folded_into(wanted, segment[found.start..segment.len()], fold, mut inner)
+        for i in 0..inner.len() { out.push(base + found.start + inner[i]) }
+    } else {
+        for i in 0..wanted.len() { out.push(base + found.start + i) }
+    }
+}
+
+priv const UNKNOWN: u8 = 255
+priv const NO_MATCH: u8 = 254
+
+/// `match_dirs` for the directory that entry `at` lies in, without the marks. Entries of one
+/// directory share the answer through `memo`, which holds one slot per entry, all `UNKNOWN`
+/// at first.
+priv fn dir_tiers(
+    e: Entries, at: u64, query: [u8], fold: fuzzy.CaseFold, mut memo: Vec<u8>, mut m: fuzzy.Matcher,
+) -> Option<u64> {
+    let r: Rec = e.recs[at]
+    if r.name_at == 0 { return .None }
+    if r.parent != NO_PARENT {
+        let known: u8 = memo[r.parent.to_u64()]
+        if known == NO_MATCH { return .None }
+        if known != UNKNOWN { return .Some(known.to_u64()) }
+    }
+    let unused: Vec<u64> = []
+    let found: Option<u64> = match_dirs(dir_part(e.path(at), r.name_at.to_u64()), query, fold, false, mut unused, mut m)
+    if r.parent != NO_PARENT {
+        memo[r.parent.to_u64()] = match found {
+            .Some(sum) => std.num.min<u64>(sum, 253).to_u8(),
+            .None => NO_MATCH,
+        }
+    }
+    found
+}
+
+/// Ranks every entry against `q` and returns the best `q.limit`.
+pub fn rank(e: Entries, q: Query, mut m: fuzzy.Matcher) -> Ranked {
+    let text: [u8] = q.text.view_of()
+    let parts: Parts = split_query(text)
+    if q.limit == 0 || (parts.dir.len() == 0 && parts.name.len() == 0) {
+        return Ranked { total: 0, hits: [] }
+    }
+    let fold: fuzzy.CaseFold = fuzzy.fold_of(.Smart, text)
+    let has_dir: bool = parts.dir.len() > 0
+    let best: Vec<Candidate> = Vec.with_capacity(std.num.min<u64>(q.limit, 1024) + 1)
+    let by_name: Vec<bool> = Vec.filled(e.recs.len(), false)
+    let memo: Vec<u8> = Vec.filled(if has_dir { e.recs.len() } else { 0 }, UNKNOWN)
+    let total: u64 = 0
+
+    for at in 0..e.recs.len() {
+        let r: Rec = e.recs[at]
+        if (r.ignored && !q.ignored) || !kind_wanted(q.kind, r.kind) { continue }
+        let path: [u8] = e.path(at)
+        let name_at: u64 = r.name_at.to_u64()
+        let found: NameMatch = if parts.name.len() == 0 {
+            NameMatch { tier: TIER_PREFIX, start: 0, dot: false, score: 0 }
+        } else {
+            let open: bool = could_enter(best, q.limit, TIER_SCATTERED * TIER_WEIGHT + depth_cost(r.depth), TIER_SCATTERED)
+            let .Some(nm) = match_name(path[name_at..path.len()], parts.name, fold, open, mut m) else { continue }
+            nm
+        }
+        let dir_tiers: u64 = if has_dir {
+            let .Some(sum) = dir_tiers(e, at, parts.dir, fold, mut memo, mut m) else { continue }
+            sum
+        } else {
+            0
+        }
+        by_name[at] = true
+        total += 1
+        let cost: u64 = (found.tier + dir_tiers) * TIER_WEIGHT + depth_cost(r.depth)
+        offer(e, mut best, q.limit, Candidate { key: sort_key(cost, found.tier, found.dot, found.score, path.len()), at })
+    }
+
+    // Too few names matched (or the query names directories): let every segment of the query
+    // match a directory name instead.
+    let whole: [u8] = if has_dir { text } else { parts.name }
+    if total < q.limit || has_dir {
+        let memo: Vec<u8> = Vec.filled(e.recs.len(), UNKNOWN)
+        for at in 0..e.recs.len() {
+            let r: Rec = e.recs[at]
+            if by_name[at] || r.name_at == 0 || (r.ignored && !q.ignored) || !kind_wanted(q.kind, r.kind) { continue }
+            let .Some(sum) = dir_tiers(e, at, whole, fold, mut memo, mut m) else { continue }
+            let path: [u8] = e.path(at)
+            total += 1
+            let cost: u64 = PATH_ONLY + sum * TIER_WEIGHT + depth_cost(r.depth)
+            offer(e, mut best, q.limit, Candidate { key: sort_key(cost, 0, false, 0, path.len()), at })
+        }
+    }
+
+    let hits: Vec<Hit> = Vec.with_capacity(best.len())
+    for i in 0..best.len() {
+        let c: Candidate = best[i]
+        let path: [u8] = e.path(c.at)
+        let name_at: u64 = e.recs[c.at].name_at.to_u64()
+        let marks: Vec<u64> = []
+        if by_name[c.at] {
+            if has_dir { let _ = match_dirs(dir_part(path, name_at), parts.dir, fold, true, mut marks, mut m) }
+            let name: [u8] = path[name_at..path.len()]
+            if parts.name.len() > 0 && match_name(name, parts.name, fold, false, mut m) is .Some(found) {
+                mark_segment(name, name_at, parts.name, found, fold, mut marks, mut m)
+            }
+        } else {
+            let _ = match_dirs(dir_part(path, name_at), whole, fold, true, mut marks, mut m)
+        }
+        hits.push(Hit { at: c.at, positions: move marks })
+    }
+    Ranked { total, hits }
+}

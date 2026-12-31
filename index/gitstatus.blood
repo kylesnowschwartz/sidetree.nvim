@@ -1,0 +1,118 @@
+/// Git status of the opened root, as one letter per changed path.
+namespace sidetree_index
+
+pub struct GitStatus {
+    /// Whether the root is inside a Git work tree.
+    pub repo: bool,
+    /// Changed files, by path relative to the root, in Git's own order.
+    pub files: Map<str, u8>,
+    /// For every directory with a change beneath it, the most significant of those changes.
+    pub dirs: Map<str, u8>,
+}
+
+pub fn GitStatus.none() -> GitStatus {
+    GitStatus { repo: false, files: Map.new(), dirs: Map.new() }
+}
+
+/// Whether two readings report the same changes.
+pub fn GitStatus.same(a: GitStatus, b: GitStatus) -> bool {
+    if a.repo != b.repo || a.files.len() != b.files.len() { return false }
+    for path in a.files.keys_view() {
+        if a.files.lookup(path) != b.files.lookup(path) { return false }
+    }
+    true
+}
+
+pub fn GitStatus.of_file(g: GitStatus, path: str) -> Option<u8> { g.files.lookup(path) }
+
+pub fn GitStatus.of_dir(g: GitStatus, path: str) -> Option<u8> { g.dirs.lookup(path) }
+
+/// The one-letter code for a status entry, or `.None` for an ignored or unchanged one. An
+/// unstaged change wins over a staged one.
+pub fn status_code(e: git.status.Entry) -> Option<u8> {
+    if !(e.conflict is .None) { return .Some('U') }
+    match e.worktree {
+        .Untracked => return .Some('?'),
+        .Ignored => return .None,
+        .Modified => return .Some('M'),
+        .TypeChanged => return .Some('M'),
+        .Deleted => return .Some('D'),
+        .Added => return .Some('A'),
+        .Unchanged => (),
+    }
+    match e.index {
+        .Added => .Some('A'),
+        .Modified => .Some('M'),
+        .TypeChanged => .Some('M'),
+        .Deleted => .Some('D'),
+        .Unchanged => .None,
+    }
+}
+
+/// How much a code matters when one directory holds several: conflicts first, untracked last.
+pub fn significance(code: u8) -> u8 {
+    match code {
+        'U' => 6,
+        'M' => 5,
+        'A' => 4,
+        'D' => 3,
+        'R' => 2,
+        '?' => 1,
+        _ => 0,
+    }
+}
+
+pub fn GitStatus.record(mut g: GitStatus, path: str, code: u8) {
+    g.files.insert(path.clone(), code)
+    let at: u64 = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) != '/' { continue }
+        let dir: str = path[0..at].clone()
+        let known: u8 = g.dirs.lookup(dir) ?? 0
+        if significance(code) > significance(known) { g.dirs.insert(move dir, code) }
+    }
+}
+
+/// Remembers, per directory, which names no ignore rule covers, so that many untracked paths in
+/// one directory cost one read of it.
+priv struct Visible {
+    priv place: Place,
+    priv names: Map<str, Set<str>>,
+}
+
+/// Whether an ignore rule covers `path` or a directory above it. `pkg/git` leaves the user's
+/// global gitignore file out, so untracked paths are checked again with the rules the walk uses.
+priv fn Visible.hides(mut v: Visible, path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = ""
+    for segment in path.split("/") {
+        if !v.names.contains(parent) { v.names.insert(parent.clone(), visible_names(v.place, parent)) }
+        let shown: bool = match v.names.get_view(parent) {
+            .Some(names) => names.contains(segment),
+            .None => true,
+        }
+        if !shown { return true }
+        parent = join_rel(parent, segment)
+    }
+    false
+}
+
+/// Reads the status of the work tree that holds the root. Paths outside the root are left out.
+pub fn read_git_status(place: Place) -> GitStatus needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = try { git.discover(place.root)? } catch {
+        git.Error.NotARepo => return GitStatus.none(),
+        _ => ?,
+    }
+    if repo.bare { return GitStatus.none() }
+    let found: GitStatus = GitStatus { repo: true, files: Map.new(), dirs: Map.new() }
+    let visible: Visible = Visible { place: place.clone(), names: Map.new() }
+    let entries: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+    for entry in entries {
+        let .Some(code) = status_code(entry) else { continue }
+        if !entry.path.starts_with(repo.prefix) { continue }
+        let rel: str = entry.path[repo.prefix.len()..entry.path.len()].clone()
+        if rel.is_empty() || (code == '?' && visible.hides(rel)) { continue }
+        found.record(rel, code)
+    }
+    found
+}

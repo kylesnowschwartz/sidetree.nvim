@@ -1,0 +1,197 @@
+/// The wire format: one JSON object per line in each direction. See `doc/protocol.md`.
+namespace sidetree_index
+
+pub enum Request {
+    Open { root: str },
+    Query { query: Query },
+    List { dir: str },
+    Git,
+    Close,
+}
+
+/// A request line as far as it could be read: the `id` (0 when it could not be read) and
+/// either the request or the text of the error to answer with.
+pub struct Incoming {
+    pub id: u64,
+    pub request: Result<Request, str>,
+}
+
+priv fn rejected(id: u64, why: str) -> Incoming {
+    Incoming { id, request: .Err(why.clone()) }
+}
+
+pub fn parse_request(line: [u8]) -> Incoming {
+    let doc: std.json.Cursor = std.json.Cursor.new(line)
+    let id: u64 = try { doc.opt_u64("id")? } catch {
+        std.json.Bad { .. } => return rejected(0, "not a JSON object with an integer id"),
+    } ?? 0
+    let request: Result<Result<Request, str>, std.json.Bad> = try read_request(doc)
+    match move request {
+        .Ok(found) => Incoming { id, request: found },
+        .Err(_) => rejected(id, "a field is missing or has the wrong type"),
+    }
+}
+
+priv fn read_request(doc: std.json.Cursor) -> Result<Request, str> fails { std.json.Bad } {
+    let op: str = doc.field("op")?.as_str()?
+    match op {
+        "open" => .Ok(Request.Open { root: doc.field("root")?.as_str()? }),
+        "query" => {
+            let kind: KindFilter = match doc.str_or("kind", "any")? {
+                "file" => .File,
+                "dir" => .Dir,
+                "any" => .Any,
+                _ => return .Err("kind must be file, dir or any"),
+            }
+            .Ok(Request.Query { query: Query {
+                text: std.bytes.of_str(doc.field("text")?.as_str()?),
+                limit: doc.u64_or("limit", 50)?,
+                ignored: doc.bool_or("ignored", false)?,
+                kind,
+            } })
+        },
+        "list" => .Ok(Request.List { dir: doc.str_or("dir", "")? }),
+        "git" => .Ok(Request.Git),
+        "close" => .Ok(Request.Close),
+        _ => .Err("unknown op: $op"),
+    }
+}
+
+priv fn begin(id: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, code: u8) {
+    out.push_str(",\"git\":\"")
+    out.push_byte(code)
+    out.push_byte('"')
+}
+
+pub fn error_line(id: u64, why: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = begin(id)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, why)
+    out.push_str("}\n")
+    out
+}
+
+pub fn ok_line(id: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = begin(id)
+    out.push_str(",\"ok\":true}\n")
+    out
+}
+
+pub fn query_line(id: u64, entries: Entries, ranked: Ranked, status: GitStatus) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = begin(id)
+    out.push_str(",\"total\":")
+    out.push_u64(ranked.total)
+    out.push_str(",\"items\":[")
+    for i in 0..ranked.hits.len() {
+        let hit: view Hit = ranked.hits[i]
+        let path: [u8] = entries.path(hit.at)
+        let kind: Kind = entries.recs[hit.at].kind
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":")
+        std.json.push_str_bytes(mut out, path)
+        out.push_str(",\"kind\":\"")
+        out.push_str(kind.label())
+        out.push_str("\",\"positions\":[")
+        for j in 0..hit.positions.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_u64(hit.positions[j])
+        }
+        out.push_byte(']')
+        if (try std.text.from_utf8_slice(path)) is .Ok(text) {
+            let code: Option<u8> = if kind is .Dir { status.of_dir(text) } else { status.of_file(text) }
+            if code is .Some(c) { push_code(mut out, c) }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+pub struct ListItem {
+    pub name: str,
+    pub kind: Kind,
+    /// For a link, what it points at; `.None` when the target is missing.
+    pub target: Option<Kind>,
+    pub ignored: bool,
+    pub git: Option<u8>,
+}
+
+pub fn list_line(id: u64, dir: str, items: Vec<ListItem>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = begin(id)
+    out.push_str(",\"dir\":")
+    std.json.push_str(mut out, dir)
+    out.push_str(",\"items\":[")
+    for i in 0..items.len() {
+        let item: view ListItem = items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, item.name)
+        out.push_str(",\"kind\":\"")
+        out.push_str(item.kind.label())
+        out.push_byte('"')
+        if item.target is .Some(target) {
+            out.push_str(",\"target_kind\":\"")
+            out.push_str(target.label())
+            out.push_byte('"')
+        }
+        out.push_str(if item.ignored { ",\"ignored\":true" } else { ",\"ignored\":false" })
+        if item.git is .Some(c) { push_code(mut out, c) }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+pub fn git_line(id: u64, status: GitStatus) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = begin(id)
+    out.push_str(if status.repo { ",\"repo\":true,\"entries\":{" } else { ",\"repo\":false,\"entries\":{" })
+    let paths: [str] = status.files.keys_view()
+    for i in 0..paths.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, paths[i])
+        out.push_str(":\"")
+        out.push_byte(status.files.lookup(paths[i]) ?? '?')
+        out.push_byte('"')
+    }
+    out.push_str("}}\n")
+    out
+}
+
+pub fn scan_event(done: bool, count: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(if done { "{\"event\":\"scan\",\"done\":true,\"count\":" } else { "{\"event\":\"scan\",\"done\":false,\"count\":" })
+    out.push_u64(count)
+    out.push_str("}\n")
+    out
+}
+
+pub fn changed_event(dirs: Vec<str>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"changed\",\"dirs\":[")
+    for i in 0..dirs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, dirs[i])
+    }
+    out.push_str("]}\n")
+    out
+}
+
+/// Sent after the whole root was walked again: any directory may have changed.
+pub fn changed_all_event() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"changed\",\"all\":true}\n")
+    out
+}
+
+pub fn git_event() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"git\"}\n")
+    out
+}
