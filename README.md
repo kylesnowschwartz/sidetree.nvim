@@ -24,14 +24,21 @@ work. The jump filter, Git marks and live updates need it.
 
 ## Install
 
-Build the index program (needs the Blood compiler, 0.0.28 at the time of writing):
+The index program is built from source, so the [Blood](https://blood-lang.org) compiler
+must be installed (0.0.28 at the time of writing). With lazy.nvim:
+
+    {
+      'kylesnowschwartz/sidetree.nvim',
+      build = function(plugin)
+        require('sidetree.build').run(plugin.dir)
+      end,
+      cmd = 'Sidetree',
+      keys = { { '\\', '<cmd>Sidetree reveal<CR>' } },
+    }
+
+The build step looks for `blood` on `PATH` and in `~/.blood/bin`. To build by hand:
 
     cd index && blood build --release -o sidetree-index
-
-Then load the plugin, for example with lazy.nvim:
-
-    { dir = '~/Code/my-projects/sidetree.nvim', cmd = 'Sidetree',
-      keys = { { '\\', '<cmd>Sidetree reveal<CR>' } } }
 
 `:checkhealth sidetree` reports whether the index program was found.
 
